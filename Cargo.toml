@@ -3,7 +3,7 @@ name = "xmip-core-library-postgresql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-library-postgresql"
+repository = "https://github.com/xmip-io/xmip-core-library-postgresql"
 description = "PostgreSQL's frontend/backend protocol 3.0, both halves: what a client and a server send, read and written; a client that logs in by trust or a cleartext password in the simple query flow; and the far end a test serves."
 publish.workspace = true
 
