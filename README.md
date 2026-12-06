@@ -21,8 +21,7 @@ password, a missing table, a syntax error are not.
 
 Who uses it: `xmip-core-transport-postgresql` and
 `xmip-core-archive-postgresql`, and the System Tests' archive cabinet serves its
-far end. Until 2026-11-13 all of it sat in the PostgreSQL transport, and the
-archive target reached it through that.
+far end.
 
 `architecture.toml` carries the maturity.
 
