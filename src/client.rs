@@ -43,7 +43,9 @@ impl Client {
         password: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let stream = net::connect(server, timeout)?;
+        // A crossing, reached within the proxy settings (`net::reach`;
+        // ADR-0078).
+        let stream = net::reach(server, timeout)?;
         let writer = stream
             .try_clone()
             .map_err(|e| classify("cloning the connection", &e))?;
