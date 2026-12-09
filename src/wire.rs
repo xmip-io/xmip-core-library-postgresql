@@ -35,15 +35,38 @@ pub const AUTH_MD5: i32 = 5;
 /// Begin SASL, which is SCRAM. Not implemented.
 pub const AUTH_SASL: i32 = 10;
 
-/// A type byte where there is one, then the length and body.
-#[must_use]
-pub fn frame(kind: Option<u8>, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 5);
+/// Opens a message at the end of `out`: its type byte where there is one,
+/// and room for the length [`close`] writes once the body is in. Where the
+/// length starts.
+pub fn open(out: &mut Vec<u8>, kind: Option<u8>) -> usize {
     if let Some(kind) = kind {
         out.byte(kind);
     }
-    out.length(body.len() + 4).bytes(body);
-    out
+    let start = out.len();
+    out.i32_be(0);
+    start
+}
+
+/// Ends the message [`open`] began at `start`: its length, counting
+/// itself, as the wire's i32.
+///
+/// # Errors
+/// A message longer than the i32 holds, or a `start` [`open`] did not give.
+pub fn close(out: &mut [u8], start: usize) -> Result<()> {
+    let (_, message) = out
+        .split_at_mut_checked(start)
+        .ok_or_else(|| protocol_error("a message closed that was not opened"))?;
+    let length = i32::try_from(message.len()).map_err(|_| {
+        protocol_error(format!(
+            "a message of {} bytes is longer than its i32 length holds",
+            message.len()
+        ))
+    })?;
+    let field = message
+        .first_chunk_mut::<4>()
+        .ok_or_else(|| protocol_error("a message closed that was not opened"))?;
+    *field = length.to_be_bytes();
+    Ok(())
 }
 
 /// A typed message: its type byte and body, or `None` when the peer closed.
@@ -98,10 +121,10 @@ pub fn read_body(reader: &mut impl Read, kind: Option<u8>) -> Result<Option<Vec<
 /// The protocol's own fields, read off codec's cursor. Integers are codec's,
 /// big-endian (`i32_be`).
 pub trait Postgres {
-    /// The next i16 count, negative read as zero.
+    /// The next i16 count.
     ///
     /// # Errors
-    /// Fewer than two bytes remain.
+    /// Fewer than two bytes remain, or the count is negative.
     fn count(&mut self) -> Result<usize>;
 
     /// The next NUL-terminated string, strictly UTF-8.
@@ -113,7 +136,8 @@ pub trait Postgres {
 
 impl Postgres for Cursor<'_> {
     fn count(&mut self) -> Result<usize> {
-        Ok(usize::try_from(self.i16_be()?).unwrap_or(0))
+        let count = self.i16_be()?;
+        usize::try_from(count).map_err(|_| protocol_error(format!("a negative count, {count}")))
     }
 
     fn cstring(&mut self) -> Result<String> {
@@ -126,11 +150,17 @@ pub trait PostgresWrite {
     /// `text` followed by the NUL that ends a wire string.
     fn cstring(&mut self, text: &str) -> &mut Self;
 
-    /// `count` as the wire's i16, saturating.
-    fn count(&mut self, count: usize) -> &mut Self;
+    /// `count` as the wire's i16.
+    ///
+    /// # Errors
+    /// A count the i16 does not hold.
+    fn count(&mut self, count: usize) -> Result<&mut Self>;
 
-    /// `length` as the wire's i32, saturating.
-    fn length(&mut self, length: usize) -> &mut Self;
+    /// `length` as the wire's i32.
+    ///
+    /// # Errors
+    /// A length the i32 does not hold.
+    fn length(&mut self, length: usize) -> Result<&mut Self>;
 }
 
 impl PostgresWrite for Vec<u8> {
@@ -138,12 +168,18 @@ impl PostgresWrite for Vec<u8> {
         self.bytes(text.as_bytes()).byte(0)
     }
 
-    fn count(&mut self, count: usize) -> &mut Self {
-        self.i16_be(i16::try_from(count).unwrap_or(i16::MAX))
+    fn count(&mut self, count: usize) -> Result<&mut Self> {
+        let count = i16::try_from(count).map_err(|_| {
+            protocol_error(format!("{count} fields are more than the i16 count holds"))
+        })?;
+        Ok(self.i16_be(count))
     }
 
-    fn length(&mut self, length: usize) -> &mut Self {
-        self.i32_be(i32::try_from(length).unwrap_or(i32::MAX))
+    fn length(&mut self, length: usize) -> Result<&mut Self> {
+        let length = i32::try_from(length).map_err(|_| {
+            protocol_error(format!("{length} bytes are more than the i32 length holds"))
+        })?;
+        Ok(self.i32_be(length))
     }
 }
 
@@ -153,29 +189,53 @@ mod tests {
 
     #[test]
     fn a_frame_carries_its_length_and_a_body_reads_its_fields() {
-        let framed = frame(Some(b'Q'), b"SELECT 1\0");
+        let mut framed = Vec::new();
+        let start = open(&mut framed, Some(b'Q'));
+        framed.cstring("SELECT 1");
+        close(&mut framed, start).expect("a short message should close");
         assert_eq!(
             &framed[..5],
             &[b'Q', 0, 0, 0, 13],
             "the length counts itself"
         );
         let (kind, body) = read_typed(&mut framed.as_slice())
-            .expect("read")
-            .expect("one");
+            .expect("a whole message should read")
+            .expect("one message should be there");
         assert_eq!(kind, b'Q');
         let mut cursor = Cursor::new(&body);
-        assert_eq!(cursor.cstring().expect("sql"), "SELECT 1");
-        assert!(read_typed(&mut &b""[..]).expect("closed").is_none());
+        assert_eq!(
+            cursor.cstring().expect("the SQL should be a string"),
+            "SELECT 1"
+        );
+        assert!(
+            read_typed(&mut &b""[..])
+                .expect("a closed connection should read as none")
+                .is_none()
+        );
 
         let mut body = Vec::new();
-        body.cstring("id").count(3).length(70_000).byte(b'Z');
+        body.cstring("id")
+            .count(3)
+            .expect("3 should fit an i16")
+            .length(70_000)
+            .expect("70,000 should fit an i32")
+            .byte(b'Z');
         let mut cursor = Cursor::new(&body);
-        assert_eq!(cursor.cstring().expect("name"), "id");
-        assert_eq!(cursor.count().expect("i16"), 3);
-        assert_eq!(cursor.i32_be().expect("i32"), 70_000);
-        assert_eq!(cursor.byte().expect("byte"), b'Z');
-        let error = cursor.byte().expect_err("past the end");
+        assert_eq!(cursor.cstring().expect("the name should be a string"), "id");
+        assert_eq!(cursor.count().expect("an i16 should follow"), 3);
+        assert_eq!(cursor.i32_be().expect("an i32 should follow"), 70_000);
+        assert_eq!(cursor.byte().expect("a byte should follow"), b'Z');
+        let error = cursor.byte().expect_err("a read past the end should fail");
         assert!(error.message.contains("runs past"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_count_or_length_its_field_does_not_hold_is_refused() {
+        let mut body = Vec::new();
+        assert!(body.count(40_000).is_err(), "over the i16");
+        assert!(body.count(32_767).is_ok(), "the i16's most");
+        assert!(Cursor::new(&[0xff, 0xff]).count().is_err(), "negative");
+        assert!(close(&mut [0, 0], 4).is_err(), "never opened");
     }
 
     #[test]
@@ -192,7 +252,11 @@ mod tests {
             read_body(&mut &[0, 0, 0, 8, 1][..], Some(b'R')).is_err(),
             "breaks off"
         );
-        assert!(read_body(&mut &b""[..], None).expect("closed").is_none());
+        assert!(
+            read_body(&mut &b""[..], None)
+                .expect("a closed connection should read as none")
+                .is_none()
+        );
         assert!(Cursor::new(b"no NUL").cstring().is_err());
     }
 }

@@ -9,12 +9,17 @@
 //! literal stands for is the caller's to read. Planning, storage and SQL
 //! are a database's.
 
+use std::fmt::NumBuffer;
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 
+use codec::writer::ByteWriter;
 use sql::{Literal, POSTGRESQL, Verb};
 
-use crate::backend::{Backend, encode_backend};
+use crate::backend::{
+    Backend, typed, write_backend, write_command_complete, write_data_row, write_error_response,
+    write_parameter_status, write_row_description,
+};
 use crate::frontend::{Frontend, read_frontend, read_startup};
 use crate::wire::{AUTH_CLEARTEXT, AUTH_OK};
 use crate::{Result, classify, protocol_error};
@@ -64,6 +69,19 @@ pub struct Session {
     columns: Vec<String>,
     rows: Vec<Vec<Option<String>>>,
     answering: Option<Answering>,
+    /// Each answer on its way, kept between them.
+    out: Vec<u8>,
+}
+
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("columns", &self.columns)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -90,10 +108,11 @@ impl Session {
             columns: Vec::new(),
             rows: Vec::new(),
             answering: None,
+            out: Vec::new(),
         };
         session.startup()?;
         if let Some(expected) = password {
-            session.write(&Backend::Authentication(AUTH_CLEARTEXT))?;
+            session.send(|out| write_backend(out, &Backend::Authentication(AUTH_CLEARTEXT)))?;
             let Some(Frontend::Password(given)) = read_frontend(&mut session.reader)? else {
                 return Err(protocol_error("the client did not answer with a password"));
             };
@@ -102,24 +121,22 @@ impl Session {
                     "password authentication failed for user \"{}\"",
                     session.user
                 );
-                session.write(&Backend::ErrorResponse {
-                    severity: "FATAL".to_string(),
-                    code: "28P01".to_string(),
-                    message: message.clone(),
-                })?;
+                session.send(|out| write_error_response(out, "FATAL", "28P01", &message))?;
                 return Err(protocol_error(message));
             }
         }
-        session.write(&Backend::Authentication(AUTH_OK))?;
-        session.write(&Backend::ParameterStatus {
-            name: "server_version".to_string(),
-            value: "16.0 (xmip)".to_string(),
+        session.send(|out| {
+            write_backend(out, &Backend::Authentication(AUTH_OK))?;
+            write_parameter_status(out, "server_version", "16.0 (xmip)")?;
+            write_backend(
+                out,
+                &Backend::BackendKeyData {
+                    process: 1,
+                    secret: 0,
+                },
+            )?;
+            write_backend(out, &Backend::ReadyForQuery(b'I'))
         })?;
-        session.write(&Backend::BackendKeyData {
-            process: 1,
-            secret: 0,
-        })?;
-        session.write(&Backend::ReadyForQuery(b'I'))?;
         Ok(session)
     }
 
@@ -208,9 +225,15 @@ impl Session {
         loop {
             match read_frontend(&mut self.reader)? {
                 Some(Frontend::Query(sql)) => {
-                    let (answer, event) = self.answer(&sql);
-                    self.write_answer(&answer)?;
-                    self.write(&Backend::ReadyForQuery(b'I'))?;
+                    let (answer, event) = self.answer(sql);
+                    let (columns, rows) = (&self.columns, &self.rows);
+                    send(&mut self.writer, &mut self.out, |out| {
+                        match &answer {
+                            Some(answer) => write_answer(out, answer)?,
+                            None => write_rows(out, columns, rows)?,
+                        }
+                        write_backend(out, &Backend::ReadyForQuery(b'I'))
+                    })?;
                     return Ok(Some(event));
                 }
                 Some(Frontend::Terminate) | None => return Ok(None),
@@ -222,22 +245,18 @@ impl Session {
         }
     }
 
-    fn answer(&mut self, sql: &str) -> (Answer, Event) {
-        if let Some(answer) = self.answering.as_mut().and_then(|f| f(sql)) {
-            return (answer, Event::Executed(sql.to_string()));
+    /// How `sql` is answered, `None` for the table's rows, and what the
+    /// client did.
+    fn answer(&mut self, sql: String) -> (Option<Answer>, Event) {
+        if let Some(answer) = self.answering.as_mut().and_then(|f| f(&sql)) {
+            return (Some(answer), Event::Executed(sql));
         }
-        let verb = Verb::of_statement(sql);
+        let verb = Verb::of_statement(&sql);
         match verb {
-            Some(Verb::Select) => (
-                Answer::Rows {
-                    columns: self.columns.clone(),
-                    rows: self.rows.clone(),
-                },
-                Event::Selected(sql.to_string()),
-            ),
-            Some(Verb::Insert) => match POSTGRESQL.parse_insert_literal(sql) {
+            Some(Verb::Select) => (None, Event::Selected(sql)),
+            Some(Verb::Insert) => match POSTGRESQL.parse_insert_literal(&sql) {
                 Some((table, column, literal)) => (
-                    Answer::Complete("INSERT 0 1".to_string()),
+                    Some(Answer::Complete("INSERT 0 1".to_string())),
                     Event::Inserted(Insert {
                         table,
                         column,
@@ -245,47 +264,63 @@ impl Session {
                     }),
                 ),
                 None => (
-                    Answer::Error {
+                    Some(Answer::Error {
                         code: "42601".to_string(),
                         message: "only INSERT INTO t (c) VALUES ('v') is served here".to_string(),
-                    },
-                    Event::Executed(sql.to_string()),
+                    }),
+                    Event::Executed(sql),
                 ),
             },
             _ => {
                 // The command tag names the verb, as the server's does.
                 let tag = verb.map_or_else(String::new, |verb| verb.name().to_ascii_uppercase());
-                (Answer::Complete(tag), Event::Executed(sql.to_string()))
+                (Some(Answer::Complete(tag)), Event::Executed(sql))
             }
         }
     }
 
-    fn write_answer(&mut self, answer: &Answer) -> Result<()> {
-        match answer {
-            Answer::Rows { columns, rows } => {
-                self.write(&Backend::RowDescription(columns.clone()))?;
-                for row in rows {
-                    self.write(&Backend::DataRow(row.clone()))?;
-                }
-                self.write(&Backend::CommandComplete(format!("SELECT {}", rows.len())))
-            }
-            Answer::Complete(tag) => self.write(&Backend::CommandComplete(tag.clone())),
-            Answer::Error { code, message } => self.write(&Backend::ErrorResponse {
-                severity: "ERROR".to_string(),
-                code: code.clone(),
-                message: message.clone(),
-            }),
-        }
+    /// The messages `write` puts in the kept buffer, sent.
+    fn send(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+        send(&mut self.writer, &mut self.out, write)
     }
+}
 
-    fn write(&mut self, message: &Backend) -> Result<()> {
-        self.writer
-            .write_all(&encode_backend(message))
-            .map_err(|e| classify("writing a message", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a message", &e))
+/// The messages `write` puts in `out`, cleared first, sent on `writer`.
+fn send(
+    writer: &mut TcpStream,
+    out: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    out.clear();
+    write(out)?;
+    writer
+        .write_all(out)
+        .map_err(|e| classify("writing a message", &e))?;
+    writer
+        .flush()
+        .map_err(|e| classify("flushing a message", &e))
+}
+
+/// `answer` at the end of `out`.
+fn write_answer(out: &mut Vec<u8>, answer: &Answer) -> Result<()> {
+    match answer {
+        Answer::Rows { columns, rows } => write_rows(out, columns, rows),
+        Answer::Complete(tag) => write_command_complete(out, tag),
+        Answer::Error { code, message } => write_error_response(out, "ERROR", code, message),
     }
+}
+
+/// `columns` and `rows`, and the tag that counts them, at the end of `out`.
+fn write_rows(out: &mut Vec<u8>, columns: &[String], rows: &[Vec<Option<String>>]) -> Result<()> {
+    write_row_description(out, columns)?;
+    for row in rows {
+        write_data_row(out, row)?;
+    }
+    typed(out, b'C', |out| {
+        let mut digits = NumBuffer::new();
+        let count = rows.len().format_into(&mut digits);
+        out.bytes(b"SELECT ").bytes(count.as_bytes()).byte(0);
+    })
 }
 
 #[cfg(test)]
@@ -317,21 +352,37 @@ mod tests {
 
     #[test]
     fn a_client_logs_in_selects_and_inserts_and_the_session_reports_each() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port should bind");
+        let address = listener
+            .local_addr()
+            .expect("the listener should have an address")
+            .to_string();
         let served = far_end(listener, Some("secret"));
         let timeout = Some(Duration::from_secs(2));
-        let mut client =
-            Client::connect(&address, "xmip", "orders", Some("secret"), timeout).expect("login");
+        let mut client = Client::connect(&address, "xmip", "orders", Some("secret"), timeout)
+            .expect("the login should succeed");
         assert_eq!(client.parameter("server_version"), Some("16.0 (xmip)"));
-        let selected = client.query("SELECT id, payload FROM inbox").expect("rows");
+        let selected = client
+            .query("SELECT id, payload FROM inbox")
+            .expect("the rows should arrive");
         assert_eq!(selected.rows, [[Some("41".to_string()), None]]);
         assert_eq!(selected.tag, "SELECT 1");
         let insert = POSTGRESQL.insert("inbox", "payload", &POSTGRESQL.quote_bytes(b"it's"));
-        assert_eq!(client.execute(&insert).expect("inserted"), "INSERT 0 1");
-        assert_eq!(client.execute("DELETE FROM inbox").expect("done"), "DELETE");
-        client.close().expect("goodbye");
-        let events = served.join().expect("thread").expect("served");
+        assert_eq!(
+            client.execute(&insert).expect("it should be inserted"),
+            "INSERT 0 1"
+        );
+        assert_eq!(
+            client
+                .execute("DELETE FROM inbox")
+                .expect("it should be done"),
+            "DELETE"
+        );
+        client.close().expect("the goodbye should be sent");
+        let events = served
+            .join()
+            .expect("the thread should not panic")
+            .expect("it should be served");
         assert_eq!(
             events[0],
             Event::Selected("SELECT id, payload FROM inbox".into())
@@ -349,16 +400,21 @@ mod tests {
 
     #[test]
     fn a_wrong_password_is_told_to_the_client_and_refused_at_both_ends() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port should bind");
+        let address = listener
+            .local_addr()
+            .expect("the listener should have an address")
+            .to_string();
         let served = far_end(listener, Some("secret"));
         let timeout = Some(Duration::from_secs(2));
         let refused = Client::connect(&address, "xmip", "orders", Some("wrong"), timeout)
-            .err()
-            .expect("wrong password");
+            .expect_err("a wrong password should be refused");
         assert!(refused.message.contains("28P01"), "{refused}");
         assert!(refused.io.is_none(), "never retried");
-        let failed = served.join().expect("thread").expect_err("refused");
+        let failed = served
+            .join()
+            .expect("the thread should not panic")
+            .expect_err("it should be refused");
         assert!(failed.message.contains("password authentication failed"));
     }
 }
