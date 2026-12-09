@@ -56,6 +56,10 @@ pub fn close(out: &mut [u8], start: usize) -> Result<()> {
     let (_, message) = out
         .split_at_mut_checked(start)
         .ok_or_else(|| protocol_error("a message closed that was not opened"))?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
     let length = i32::try_from(message.len()).map_err(|_| {
         protocol_error(format!(
             "a message of {} bytes is longer than its i32 length holds",
@@ -74,14 +78,14 @@ pub fn close(out: &mut [u8], start: usize) -> Result<()> {
 /// # Errors
 /// A read that failed, a length under four or over `net::MAX_BODY`.
 pub fn read_typed(reader: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut kind = [0u8];
+    let mut kind = 0u8;
     let read = reader
-        .read(&mut kind)
+        .read(std::slice::from_mut(&mut kind))
         .map_err(|e| classify("reading a message type", &e))?;
     if read == 0 {
         return Ok(None);
     }
-    read_body(reader, Some(kind[0])).map(|body| body.map(|b| (kind[0], b)))
+    read_body(reader, Some(kind)).map(|body| body.map(|b| (kind, b)))
 }
 
 /// The body behind a length, the length counting itself. Where `kind` is
@@ -92,14 +96,15 @@ pub fn read_typed(reader: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>> {
 pub fn read_body(reader: &mut impl Read, kind: Option<u8>) -> Result<Option<Vec<u8>>> {
     let mut length = [0u8; 4];
     if kind.is_none() {
-        let first = reader
-            .read(&mut length[..1])
+        let [first, rest @ ..] = &mut length;
+        let read = reader
+            .read(std::slice::from_mut(first))
             .map_err(|e| classify("reading a message length", &e))?;
-        if first == 0 {
+        if read == 0 {
             return Ok(None);
         }
         reader
-            .read_exact(&mut length[1..])
+            .read_exact(rest)
             .map_err(|e| classify("reading a message length", &e))?;
     } else {
         reader
@@ -135,6 +140,10 @@ pub trait Postgres {
 }
 
 impl Postgres for Cursor<'_> {
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the count is negative, which the refusal says"
+    )]
     fn count(&mut self) -> Result<usize> {
         let count = self.i16_be()?;
         usize::try_from(count).map_err(|_| protocol_error(format!("a negative count, {count}")))
@@ -169,6 +178,11 @@ impl PostgresWrite for Vec<u8> {
     }
 
     fn count(&mut self, count: usize) -> Result<&mut Self> {
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the value does not fit, which the \
+                      refusal says"
+        )]
         let count = i16::try_from(count).map_err(|_| {
             protocol_error(format!("{count} fields are more than the i16 count holds"))
         })?;
@@ -176,6 +190,11 @@ impl PostgresWrite for Vec<u8> {
     }
 
     fn length(&mut self, length: usize) -> Result<&mut Self> {
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the value does not fit, which the \
+                      refusal says"
+        )]
         let length = i32::try_from(length).map_err(|_| {
             protocol_error(format!("{length} bytes are more than the i32 length holds"))
         })?;

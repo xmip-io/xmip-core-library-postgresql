@@ -1,4 +1,11 @@
 #![forbid(unsafe_code)]
+// A Party's bytes are read here: every offset, length and index is checked
+// and refused when it does not fit, never wrapped or a panic. A test's own
+// bytes, written beside it, are not a Party's.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! `PostgreSQL`'s frontend/backend protocol, version 3.0, both halves, once.
 //!

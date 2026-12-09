@@ -15,6 +15,10 @@ use crate::wire::{Postgres, PostgresWrite, close, open, read_typed};
 
 /// What a server sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "BackendKeyData is the protocol's own name for the message"
+)]
 pub enum Backend {
     /// One of the `AUTH_*` methods, or done.
     Authentication(i32),
@@ -50,6 +54,11 @@ pub enum Backend {
 /// Where the message is longer than the wire's lengths hold: more than
 /// 32,767 columns, or 2 GiB. [`write_backend`] says so as an error.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "under # Panics; the Result is write_backend's, and this signature is one its \
+              caller outside this share holds"
+)]
 pub fn encode_backend(message: &Backend) -> Vec<u8> {
     let mut out = Vec::new();
     write_backend(&mut out, message)
