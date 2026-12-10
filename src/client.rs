@@ -44,7 +44,7 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Self> {
         // A crossing, reached within the proxy settings (`net::reach`;
-        // ADR-0078).
+        // ADR-0079).
         let stream = net::reach(server, timeout)?;
         let writer = stream
             .try_clone()
