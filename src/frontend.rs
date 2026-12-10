@@ -9,7 +9,7 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 
 use crate::wire::{
-    PROTOCOL_3_0, Postgres, PostgresWrite, SSL_REQUEST, frame, read_body, read_typed,
+    PROTOCOL_3_0, Postgres, PostgresWrite, SSL_REQUEST, close, open, read_body, read_typed,
 };
 use crate::{Result, protocol_error};
 
@@ -23,34 +23,44 @@ pub enum Frontend {
     Terminate,
 }
 
-/// `message` as bytes on the wire.
-#[must_use]
-pub fn encode_frontend(message: &Frontend) -> Vec<u8> {
-    let mut body = Vec::new();
-    let kind = match message {
+/// `message` as bytes on the wire, at the end of `out`.
+///
+/// # Errors
+/// A message longer than its length holds.
+pub fn write_frontend(out: &mut Vec<u8>, message: &Frontend) -> Result<()> {
+    match message {
         Frontend::SslRequest => {
-            body.i32_be(SSL_REQUEST);
-            None
+            let start = open(out, None);
+            out.i32_be(SSL_REQUEST);
+            close(out, start)
         }
-        Frontend::Startup { user, database } => {
-            body.i32_be(PROTOCOL_3_0);
-            for (name, value) in [("user", user), ("database", database)] {
-                body.cstring(name).cstring(value);
-            }
-            body.push(0);
-            None
+        Frontend::Startup { user, database } => write_startup(out, user, database),
+        Frontend::Password(password) => write_text(out, b'p', password),
+        Frontend::Query(sql) => write_text(out, b'Q', sql),
+        Frontend::Terminate => {
+            let start = open(out, Some(b'X'));
+            close(out, start)
         }
-        Frontend::Password(password) => {
-            body.cstring(password);
-            Some(b'p')
-        }
-        Frontend::Query(sql) => {
-            body.cstring(sql);
-            Some(b'Q')
-        }
-        Frontend::Terminate => Some(b'X'),
-    };
-    frame(kind, &body)
+    }
+}
+
+/// The startup message for `user` on `database`, at the end of `out`.
+pub(crate) fn write_startup(out: &mut Vec<u8>, user: &str, database: &str) -> Result<()> {
+    let start = open(out, None);
+    out.i32_be(PROTOCOL_3_0);
+    for (name, value) in [("user", user), ("database", database)] {
+        out.cstring(name).cstring(value);
+    }
+    out.byte(0);
+    close(out, start)
+}
+
+/// A message of one string — a password `p`, a query `Q` — at the end of
+/// `out`.
+pub(crate) fn write_text(out: &mut Vec<u8>, kind: u8, text: &str) -> Result<()> {
+    let start = open(out, Some(kind));
+    out.cstring(text);
+    close(out, start)
 }
 
 /// Read what a client opens with: the startup message, or a request for
@@ -115,40 +125,55 @@ pub fn read_frontend(reader: &mut impl Read) -> Result<Option<Frontend>> {
 mod tests {
     use super::*;
 
+    /// `message` as bytes on the wire.
+    fn encoded(message: &Frontend) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_frontend(&mut out, message).expect("a short message should encode");
+        out
+    }
+
     #[test]
     fn every_frontend_message_round_trips() {
         let startup = Frontend::Startup {
             user: "xmip".into(),
             database: "orders".into(),
         };
-        let bytes = encode_frontend(&startup);
+        let bytes = encoded(&startup);
         assert_eq!(
             &bytes[..8],
             &[0, 0, 0, 35, 0, 3, 0, 0],
             "the length counts itself"
         );
         assert_eq!(
-            read_startup(&mut bytes.as_slice()).expect("read"),
+            read_startup(&mut bytes.as_slice()).expect("the startup should read"),
             Some(startup)
         );
-        let ssl = encode_frontend(&Frontend::SslRequest);
+        let ssl = encoded(&Frontend::SslRequest);
         assert_eq!(
-            read_startup(&mut ssl.as_slice()).expect("read"),
+            read_startup(&mut ssl.as_slice()).expect("the request for TLS should read"),
             Some(Frontend::SslRequest)
         );
-        assert!(read_startup(&mut &b""[..]).expect("closed").is_none());
+        assert!(
+            read_startup(&mut &b""[..])
+                .expect("a closed connection should read as none")
+                .is_none()
+        );
         for message in [
             Frontend::Password("secret".into()),
             Frontend::Query("SELECT 1".into()),
             Frontend::Terminate,
         ] {
-            let bytes = encode_frontend(&message);
+            let bytes = encoded(&message);
             assert_eq!(
-                read_frontend(&mut bytes.as_slice()).expect("read"),
+                read_frontend(&mut bytes.as_slice()).expect("the message should read"),
                 Some(message)
             );
         }
-        assert!(read_frontend(&mut &b""[..]).expect("closed").is_none());
+        assert!(
+            read_frontend(&mut &b""[..])
+                .expect("a closed connection should read as none")
+                .is_none()
+        );
     }
 
     #[test]

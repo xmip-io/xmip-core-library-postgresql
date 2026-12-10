@@ -11,10 +11,14 @@ use codec::unicode::Form;
 use codec::writer::ByteWriter;
 
 use crate::Result;
-use crate::wire::{Postgres, PostgresWrite, frame, read_typed};
+use crate::wire::{Postgres, PostgresWrite, close, open, read_typed};
 
 /// What a server sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "BackendKeyData is the protocol's own name for the message"
+)]
 pub enum Backend {
     /// One of the `AUTH_*` methods, or done.
     Authentication(i32),
@@ -45,74 +49,120 @@ pub enum Backend {
 }
 
 /// `message` as bytes on the wire.
+///
+/// # Panics
+/// Where the message is longer than the wire's lengths hold: more than
+/// 32,767 columns, or 2 GiB. [`write_backend`] says so as an error.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "under # Panics; the Result is write_backend's, and this signature is one its \
+              caller outside this share holds"
+)]
 pub fn encode_backend(message: &Backend) -> Vec<u8> {
-    let mut body = Vec::new();
-    let kind = match message {
-        Backend::Authentication(method) => {
-            body.i32_be(*method);
-            b'R'
-        }
-        Backend::ParameterStatus { name, value } => {
-            body.cstring(name).cstring(value);
-            b'S'
-        }
-        Backend::BackendKeyData { process, secret } => {
-            body.i32_be(*process).i32_be(*secret);
-            b'K'
-        }
-        Backend::ReadyForQuery(status) => {
-            body.push(*status);
-            b'Z'
-        }
-        Backend::RowDescription(columns) => {
-            body.count(columns.len());
-            for column in columns {
-                body.cstring(column)
-                    .i32_be(0) // table
-                    .i16_be(0) // attribute
-                    .i32_be(25) // text
-                    .i16_be(-1) // varlena
-                    .i32_be(-1) // no modifier
-                    .i16_be(0); // text format
-            }
-            b'T'
-        }
-        Backend::DataRow(values) => {
-            body.count(values.len());
-            for value in values {
-                match value {
-                    Some(text) => body.length(text.len()).bytes(text.as_bytes()),
-                    None => body.i32_be(-1),
-                };
-            }
-            b'D'
-        }
-        Backend::CommandComplete(tag) => {
-            body.cstring(tag);
-            b'C'
-        }
-        Backend::EmptyQueryResponse => b'I',
+    let mut out = Vec::new();
+    write_backend(&mut out, message)
+        .expect("a message should fit the wire's i16 counts and i32 lengths");
+    out
+}
+
+/// `message` as bytes on the wire, at the end of `out`.
+///
+/// # Errors
+/// A message longer than the wire's lengths hold.
+pub fn write_backend(out: &mut Vec<u8>, message: &Backend) -> Result<()> {
+    match message {
+        Backend::Authentication(method) => typed(out, b'R', |out| {
+            out.i32_be(*method);
+        }),
+        Backend::ParameterStatus { name, value } => write_parameter_status(out, name, value),
+        Backend::BackendKeyData { process, secret } => typed(out, b'K', |out| {
+            out.i32_be(*process).i32_be(*secret);
+        }),
+        Backend::ReadyForQuery(status) => typed(out, b'Z', |out| {
+            out.byte(*status);
+        }),
+        Backend::RowDescription(columns) => write_row_description(out, columns),
+        Backend::DataRow(values) => write_data_row(out, values),
+        Backend::CommandComplete(tag) => write_command_complete(out, tag),
+        Backend::EmptyQueryResponse => typed(out, b'I', |_| {}),
         Backend::ErrorResponse {
             severity,
             code,
             message,
-        } => {
-            for (field, value) in [
-                (b'S', severity),
-                (b'V', severity),
-                (b'C', code),
-                (b'M', message),
-            ] {
-                body.push(field);
-                body.cstring(value);
-            }
-            body.push(0);
-            b'E'
-        }
-        Backend::Other(kind) => *kind,
-    };
-    frame(Some(kind), &body)
+        } => write_error_response(out, severity, code, message),
+        Backend::Other(kind) => typed(out, *kind, |_| {}),
+    }
+}
+
+/// A message of `kind` whose body `body` writes, at the end of `out`.
+pub(crate) fn typed(out: &mut Vec<u8>, kind: u8, body: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+    let start = open(out, Some(kind));
+    body(out);
+    close(out, start)
+}
+
+/// A parameter the server reports at login, at the end of `out`.
+pub(crate) fn write_parameter_status(out: &mut Vec<u8>, name: &str, value: &str) -> Result<()> {
+    typed(out, b'S', |out| {
+        out.cstring(name).cstring(value);
+    })
+}
+
+/// The columns of the rows to come, each text, at the end of `out`.
+pub(crate) fn write_row_description(out: &mut Vec<u8>, columns: &[String]) -> Result<()> {
+    let start = open(out, Some(b'T'));
+    out.count(columns.len())?;
+    for column in columns {
+        out.cstring(column)
+            .i32_be(0) // table
+            .i16_be(0) // attribute
+            .i32_be(25) // text
+            .i16_be(-1) // varlena
+            .i32_be(-1) // no modifier
+            .i16_be(0); // text format
+    }
+    close(out, start)
+}
+
+/// One row, each column text or NULL, at the end of `out`.
+pub(crate) fn write_data_row(out: &mut Vec<u8>, values: &[Option<String>]) -> Result<()> {
+    let start = open(out, Some(b'D'));
+    out.count(values.len())?;
+    for value in values {
+        match value {
+            Some(text) => out.length(text.len())?.bytes(text.as_bytes()),
+            None => out.i32_be(-1),
+        };
+    }
+    close(out, start)
+}
+
+/// The tag a statement completed with, at the end of `out`.
+pub(crate) fn write_command_complete(out: &mut Vec<u8>, tag: &str) -> Result<()> {
+    typed(out, b'C', |out| {
+        out.cstring(tag);
+    })
+}
+
+/// An error, at the end of `out`.
+pub(crate) fn write_error_response(
+    out: &mut Vec<u8>,
+    severity: &str,
+    code: &str,
+    message: &str,
+) -> Result<()> {
+    let start = open(out, Some(b'E'));
+    for (field, value) in [
+        (b'S', severity),
+        (b'V', severity),
+        (b'C', code),
+        (b'M', message),
+    ] {
+        out.byte(field).cstring(value);
+    }
+    out.byte(0);
+    close(out, start)
 }
 
 /// Read one message from a server, or `None` when it closed.
@@ -148,12 +198,10 @@ pub fn read_backend(reader: &mut impl Read) -> Result<Option<Backend>> {
             let count = cursor.count()?;
             let mut values = Vec::with_capacity(count);
             for _ in 0..count {
-                let length = cursor.i32_be()?;
-                values.push(if length < 0 {
-                    None
-                } else {
-                    let bytes = cursor.take(usize::try_from(length).unwrap_or(0))?;
-                    Some(Form::Utf8.decode(bytes)?)
+                // A negative length is NULL.
+                values.push(match usize::try_from(cursor.i32_be()?) {
+                    Ok(length) => Some(Form::Utf8.decode(cursor.take(length)?)?),
+                    Err(_) => None,
                 });
             }
             Backend::DataRow(values)
@@ -217,11 +265,21 @@ mod tests {
         ] {
             let bytes = encode_backend(&message);
             assert_eq!(
-                read_backend(&mut bytes.as_slice()).expect("read"),
+                read_backend(&mut bytes.as_slice()).expect("the message should read"),
                 Some(message)
             );
         }
-        assert!(read_backend(&mut &b""[..]).expect("closed").is_none());
+        assert!(
+            read_backend(&mut &b""[..])
+                .expect("a closed connection should read as none")
+                .is_none()
+        );
+        let mut out = Vec::new();
+        let wide = Backend::DataRow(vec![None; 40_000]);
+        assert!(
+            write_backend(&mut out, &wide).is_err(),
+            "over the i16 count"
+        );
     }
 
     #[test]

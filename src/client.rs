@@ -2,12 +2,13 @@
 //! and its rows, a statement and its tag. Text format only, which is what
 //! the simple query flow gives.
 
+use std::borrow::Cow;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use crate::backend::{Backend, read_backend};
-use crate::frontend::{Frontend, encode_frontend};
+use crate::frontend::{Frontend, write_frontend, write_startup, write_text};
 use crate::wire::{AUTH_CLEARTEXT, AUTH_MD5, AUTH_OK, AUTH_SASL};
 use crate::{Result, classify, protocol_error};
 
@@ -27,6 +28,18 @@ pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     parameters: Vec<(String, String)>,
+    /// Each message on its way, kept between them.
+    out: Vec<u8>,
+}
+
+/// Not the message on its way, which may be a password.
+impl core::fmt::Debug for Client {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("server", &self.writer.peer_addr().ok())
+            .field("parameters", &self.parameters)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -53,11 +66,9 @@ impl Client {
             reader: BufReader::new(stream),
             writer,
             parameters: Vec::new(),
+            out: Vec::new(),
         };
-        client.write(&Frontend::Startup {
-            user: user.to_string(),
-            database: database.to_string(),
-        })?;
+        client.send(|out| write_startup(out, user, database))?;
         loop {
             match read_backend(&mut client.reader)? {
                 Some(Backend::Authentication(AUTH_OK)) => {}
@@ -67,13 +78,13 @@ impl Client {
                             "the server asks for a password and none is configured",
                         ));
                     };
-                    client.write(&Frontend::Password(password.to_string()))?;
+                    client.send(|out| write_text(out, b'p', password))?;
                 }
                 Some(Backend::Authentication(method)) => {
                     let name = match method {
-                        AUTH_MD5 => "MD5".to_string(),
-                        AUTH_SASL => "SCRAM".to_string(),
-                        other => format!("method {other}"),
+                        AUTH_MD5 => Cow::Borrowed("MD5"),
+                        AUTH_SASL => Cow::Borrowed("SCRAM"),
+                        other => Cow::Owned(format!("method {other}")),
                     };
                     return Err(protocol_error(format!(
                         "the server asks for {name}, and this crate speaks trust and cleartext only"
@@ -115,7 +126,7 @@ impl Client {
     /// # Errors
     /// Where the server went away or answered with an error.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        self.write(&Frontend::Query(sql.to_string()))?;
+        self.send(|out| write_text(out, b'Q', sql))?;
         let mut result = QueryResult::default();
         let mut failed = None;
         loop {
@@ -148,12 +159,15 @@ impl Client {
     /// # Errors
     /// Where the server had already gone.
     pub fn close(mut self) -> Result<()> {
-        self.write(&Frontend::Terminate)
+        self.send(|out| write_frontend(out, &Frontend::Terminate))
     }
 
-    fn write(&mut self, message: &Frontend) -> Result<()> {
+    /// The message `write` puts in the kept buffer, sent.
+    fn send(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
+        self.out.clear();
+        write(&mut self.out)?;
         self.writer
-            .write_all(&encode_frontend(message))
+            .write_all(&self.out)
             .map_err(|e| classify("writing a message", &e))?;
         self.writer
             .flush()
